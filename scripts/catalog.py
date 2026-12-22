@@ -146,3 +146,29 @@ NL_CODE_DIRS = {
     "code-wallon-du-developpement-territorial": "waals-wetboek-van-ruimtelijke-ontwikkeling",
     "code-wallon-du-tourisme": "waals-toerismewetboek",
 }
+
+# Federated entity (region/community key, matching TYPES) for regional and community codes
+# (keyed by the slug of the French Justel type). Codes remain under codes/ and wetboeken/
+# on disk, while gaining a `region:` field in frontmatter.
+CODE_REGIONS = {
+    "code-bruxellois-de-l-air-du-climat-et-de-la-maitrise-de-l-energie": "bruxelles",
+    "code-bruxellois-de-l-amenagement-du-territoire": "bruxelles",
+    "code-bruxellois-du-logement": "bruxelles",
+    "code-electoral-communal-bruxellois": "bruxelles",
+    "code-de-l-enseignement-fondamental-et-secondaire": "communaute-francaise",
+    "code-de-l-enseignement-superieur": "flandre",
+    "code-flamand-de-l-amenagement-du-territoire": "flandre",
+    "code-flamand-de-l-enseignement-secondaire": "flandre",
+    "code-flamand-de-la-fiscalite": "flandre",
+    "code-flamand-du-logement": "flandre",
+    "code-de-la-democratie-locale-et-de-la-decentralisation": "wallonie",
+    "code-de-la-fonction-publique-wallonne": "wallonie",
+    "code-wallon-de-l-action-sociale-et-de-la-sante": "wallonie",
+    "code-wallon-de-l-agriculture": "wallonie",
+    "code-wallon-de-l-amenagement-du-territoire": "wallonie",
+    "code-wallon-de-l-environnement": "wallonie",
+    "code-wallon-de-l-habitation-durable": "wallonie",
+    "code-wallon-du-bien-etre-des-animaux": "wallonie",
+    "code-wallon-du-developpement-territorial": "wallonie",
+    "code-wallon-du-tourisme": "wallonie",
+}
