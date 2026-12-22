@@ -20,7 +20,7 @@ from datetime import date
 
 import lxml.html
 
-from catalog import DIRS, FM_TYPE, NL_CODE_DIRS, TYPES, ar_has_legislative_force
+from catalog import CODE_REGIONS, DIRS, FM_TYPE, NL_CODE_DIRS, TYPES, ar_has_legislative_force
 from common import BASE, LISTS, RAW, REPO, cached, http
 from list_texts import slug as dtslug
 
@@ -275,6 +275,42 @@ def promulgation(parsed, item):
     return parse_date(item["title"].split(" - ")[0])
 
 
+BODY_REPEAL_RE = re.compile(
+    r"^(?:[\[\(<]?\s*(?:abrog[ée]+(?:\s+par)?|opgeheven(?:\s+(?:bij|door))?|retir[ée]+(?:\s+par)?|"
+    r"ingetrokken(?:\s+(?:bij|door))?|annul[ée]+(?:\s+par)?|vernietigd(?:\s+(?:bij|door))?)\s*[\]\)>]?"
+    r"(?:\s*(?:<[^>]+>|\([^)]*\)))*\s*)+$",
+    re.I,
+)
+
+
+def _body_repeal_status(text_html: str) -> tuple[bool, date | None]:
+    """Detect texts whose entire body has been replaced by a repeal placeholder (no articles left)."""
+    if not text_html or SEG_RE.search(text_html):
+        return False, None
+    plain = strip_tags(text_html)
+    if not plain or len(plain) > 600:
+        return False, None
+    # Strip Justel angle-bracket amendment tags only after checking that the body starts with a repeal marker
+    if not re.match(
+        r"^[\[\(<]?\s*(?:abrog[ée]+|opgeheven|retir[ée]+|ingetrokken|annul[ée]+|vernietigd)\b",
+        plain,
+        re.I,
+    ):
+        return False, None
+    # Preserve raw angle-bracketed text from html-unescaped body for matching
+    raw_plain = re.sub(r"\s+", " ", htmlmod.unescape(re.sub(r"</?(?:p|div|br|span|a|font|b|i|strong|em)[^>]*>", " ", text_html, flags=re.I))).strip()
+    if not BODY_REPEAL_RE.match(raw_plain):
+        return False, None
+    eff_dates = [
+        d for m in re.finditer(r"(?:En vigueur|Inwerkingtreding)\s*:\s*(\d{2}-\d{2}-\d{4})", raw_plain, re.I)
+        if (d := parse_date(m.group(1)))
+    ]
+    if eff_dates and all(d > TODAY for d in eff_dates):
+        return False, None
+    past = [d for d in eff_dates if d <= TODAY]
+    return True, (max(past) if past else None)
+
+
 def status_of(parsed):
     f = parsed["fields"]
     fin = parse_date(f.get("fin de validité") or f.get("fin de validit&eacute") or f.get("opheffing"))
@@ -291,15 +327,21 @@ def status_of(parsed):
         return "repealed", fin or d
     if abrog and not (fin and fin > TODAY):
         return "repealed", fin
+    # whole-text repeal where Justel replaced the body with a single [Abrogé]/[Opgeheven] placeholder
+    body_rep, rep_date = _body_repeal_status(parsed.get("text_html", ""))
+    if body_rep and not (fin and fin > TODAY):
+        return "repealed", fin or rep_date
     return "in_force", fin
 
 
 def last_amended(parsed):
+    dates = []
     for n in parsed["notes"]:
-        m = re.search(r"(?:mise à jour au|tekstbijwerking tot|bijgewerkt tot)\s*(\d{2}-\d{2}-\d{4})", n)
-        if m:
-            return parse_date(m.group(1))
-    return None
+        for m in re.finditer(r"(?:mise à jour au|tekstbijwerking tot|bijgewerkt tot)\s*(\d{2}-\d{2}-\d{4})", n):
+            d = parse_date(m.group(1))
+            if d:
+                dates.append(d)
+    return max(dates) if dates else None
 
 
 def strip_date_prefix(title: str) -> str:
@@ -321,7 +363,38 @@ def rel_path(lang, item, parsed, prom, code_dirs):
 
 
 def cat_of(dt):
-    return TYPES.get(dt, ("code", None))
+    if dt in TYPES:
+        return TYPES[dt]
+    return ("code", CODE_REGIONS.get(dtslug(dt)))
+
+
+# Ownership precedence when Justel lists the same NUMAC under multiple `dt` types:
+# constitution > code (longest/most specific dt wins for prefix searches like CODE PENAL SOCIAL)
+# > arrete-loi (deduplicates the 36 besluitwetten/arrêtés-lois also returned under LOI) > rest.
+OWNER_RANK = {
+    "constitution": 100,
+    "code": 90,
+    "arrete-loi": 80,
+    "decret": 70,
+    "ordonnance": 70,
+    "arrete-regent": 60,
+    "arrete-royal": 50,
+    "accord": 40,
+    "loi": 30,
+}
+
+
+def dt_specificity(dt: str) -> tuple[int, int]:
+    return (OWNER_RANK.get(cat_of(dt)[0], 10), len(dt))
+
+
+def assign_owners(dt_numacs: dict[str, list[str]]) -> dict[str, str]:
+    """Return {numac: winning_dt} so every NUMAC is written under a single canonical type."""
+    owner: dict[str, str] = {}
+    for dt in sorted(dt_numacs, key=dt_specificity):
+        for numac in dt_numacs[dt]:
+            owner[numac] = dt
+    return owner
 
 
 def render(lang, item, parsed, prom, rel):
@@ -443,7 +516,7 @@ def main():
     ap.add_argument("dts", nargs="*")
     a = ap.parse_args()
     MANIFEST.mkdir(parents=True, exist_ok=True)
-    files = sorted(LISTS.glob("*.jsonl"))
+    all_files = sorted(LISTS.glob("*.jsonl"))
     # default order: constitution, codes, laws, regional texts, the rest
     prio = {"constitution": 0, "code": 1, "loi": 2, "decret": 3, "ordonnance": 3}
 
@@ -451,23 +524,21 @@ def main():
         with open(f, encoding="utf-8") as fh:
             line = fh.readline()
         return json.loads(line)["dt"] if line.strip() else ""
-    order = {f: first_dt(f) for f in files}
+    order = {f: first_dt(f) for f in all_files}
     if a.dts:
-        files = [f for d in a.dts for f in files if order[f] == d]
+        files = [f for d in a.dts for f in all_files if order[f] == d]
     else:
-        files.sort(key=lambda f: (prio.get(cat_of(order[f])[0], 9), f.name))
+        files = sorted(all_files, key=lambda f: (prio.get(cat_of(order[f])[0], 9), f.name))
     lock = threading.Lock()
-    # texts listed both under a CODE type and another type (e.g. LOI) are written once, as code
-    # Justel's type search is a prefix search ("CODE PENAL" also returns "CODE PENAL SOCIAL"):
-    # a text listed under several code types belongs to the longest (most specific) one.
-    code_numacs, code_owner = set(), {}
-    for f in sorted(files, key=lambda f: len(order[f])):
-        if cat_of(order[f])[0] == "code":
-            for x in f.read_text(encoding="utf-8").splitlines():
-                if x.strip():
-                    n = json.loads(x)["numac"]
-                    code_numacs.add(n)
-                    code_owner[n] = order[f]
+    # Texts listed under multiple Justel types (e.g. CODE + LOI, CODE PENAL + CODE PENAL SOCIAL,
+    # or ARRETE-LOI + LOI) are assigned to a single canonical owning type across all lists.
+    dt_numacs: dict[str, list[str]] = {}
+    for f in all_files:
+        dt_val = order[f]
+        if not dt_val:
+            continue
+        dt_numacs[dt_val] = [json.loads(x)["numac"] for x in f.read_text(encoding="utf-8").splitlines() if x.strip()]
+    owner_of = assign_owners(dt_numacs)
     for lf in files:
         items = [json.loads(x) for x in lf.read_text(encoding="utf-8").splitlines() if x.strip()]
         if not items:
@@ -493,10 +564,7 @@ def main():
                           if not GERMAN_RE.search(it["title"])]
                 nl_dir = nl_code_dir(titles, ascii_slug(fr_dir, 60))
             code_dirs = {"fr": ascii_slug(fr_dir, 60), "nl": ascii_slug(nl_dir, 70)}
-        if cat != "code":
-            items = [it for it in items if it["numac"] not in code_numacs]
-        else:
-            items = [it for it in items if code_owner.get(it["numac"]) == dt]
+        items = [it for it in items if owner_of.get(it["numac"]) == dt]
         todo = [it for it in items if it["numac"] not in done]
         print(f"{dt}: {len(items)} listed, {len(todo)} to do", flush=True)
         n = 0
